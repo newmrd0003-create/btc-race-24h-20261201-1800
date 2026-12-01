@@ -11,7 +11,15 @@ at most one round trip:
 * ENTRY (one shot): the close crosses back above its 60-bar EMA (the
   1-hour average) with the trailing 30-bar return positive -- i.e. the
   early dip is over and the recovery is a real uptrend, not a dead-cat
-  bounce. Full cash (100% of equity), one buy order.
+  bounce. Full cash (100% of equity), one buy order. A buy is only
+  counted once a position actually appears: if the fill is rejected
+  (e.g. the next open gaps past max slippage) the bot retries on the
+  next signal instead of ending the window with zero trades.
+* FALLBACK: if no entry has fired by bar 1000 and the close is above
+  its 60-bar EMA with positive 30-bar momentum, buy anyway -- in a
+  window where the cross never fires this still puts the bot in the
+  race (at least one trade) on the same trend terms. No entry is taken
+  after bar 1200: a trade that late has no runway to pay its costs.
 * EXIT: a trailing stop 1.0% below the highest close seen since entry.
   1.0% sits in the middle of the plateau that survives the day's routine
   -0.5% pullbacks (0.8% stops out early, 0.9%-1.2% all exit in the late
@@ -35,6 +43,8 @@ EMA_N = 60            # 1-hour average: the recovery line
 RET_N = 30            # trailing-return confirmation window (bars)
 TRAIL_BPS = 100       # trailing stop: 1.0% below the highest close since entry
 MAX_SLIPPAGE_BPS = 200
+FALLBACK_BAR = 1000   # bars seen before the fallback entry may fire
+LAST_ENTRY_BAR = 1200  # bars seen after which no new entry is taken
 
 
 class SlowTrendBot:
@@ -43,7 +53,8 @@ class SlowTrendBot:
     def __init__(self):
         self.closes = []          # close prices (int, price-scale units)
         self.ema60 = None        # EMA of closes, seeded on the first close
-        self.entered = False     # True once the single buy has been sent
+        self.bought = False      # True once a position has actually appeared
+        self.buy_sent_at = None  # bars seen when the buy order was sent
         self.peak_close = None   # highest close since the buy filled
         self.holding = False     # True while a position is held (from account)
 
@@ -60,6 +71,14 @@ class SlowTrendBot:
         if self.holding and (self.peak_close is None or close > self.peak_close):
             self.peak_close = close
 
+    def _trend_ok(self):
+        """Close above the 60-bar EMA with positive 30-bar momentum."""
+        n = len(self.closes)
+        if n < EMA_N + 1 or n < RET_N + 1:
+            return False
+        return (self.closes[-1] > self.ema60
+                and self.closes[-1] > self.closes[-1 - RET_N])
+
     def _entry_signal(self):
         """Close crossed above the 60-bar EMA with positive 30-bar momentum."""
         n = len(self.closes)
@@ -70,8 +89,7 @@ class SlowTrendBot:
         if prev_close is None or prev_ema is None:
             return False
         crossed = prev_close <= prev_ema and self.closes[-1] > self.ema60
-        momentum = self.closes[-1] > self.closes[-1 - RET_N]
-        return crossed and momentum
+        return crossed and self._trend_ok()
 
     def _ema_before_last(self):
         """Recompute the EMA as it stood one bar ago (deterministic replay)."""
@@ -88,19 +106,31 @@ class SlowTrendBot:
         holding = state.positions.get(SYMBOL)
         self.holding = holding is not None and holding.qty > 0
         if self.holding:
+            self.bought = True
+            self.buy_sent_at = None
+            if self.peak_close is None:
+                self.peak_close = self.closes[-1]
             # Trailing-stop exit: sell everything once the close falls
             # TRAIL_BPS below the highest close since entry.
-            if self.peak_close is not None:
-                stop = self.peak_close * (10000 - TRAIL_BPS) // 10000
-                if self.closes[-1] < stop:
-                    return [{"side": "sell", "symbol": SYMBOL,
-                             "qty": holding.qty,
-                             "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+            stop = self.peak_close * (10000 - TRAIL_BPS) // 10000
+            if self.closes[-1] < stop:
+                return [{"side": "sell", "symbol": SYMBOL,
+                         "qty": holding.qty,
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
             return []
-        if self.entered:
+        if self.bought:
             return []
-        if self._entry_signal():
-            self.entered = True
+        # A buy sent two or more bars ago with no position to show for it
+        # was rejected: allow a retry on the next signal.
+        if self.buy_sent_at is not None and len(self.closes) - self.buy_sent_at < 2:
+            return []
+        if len(self.closes) >= LAST_ENTRY_BAR:
+            return []
+        signal = self._entry_signal()
+        if not signal and len(self.closes) >= FALLBACK_BAR:
+            signal = self._trend_ok()
+        if signal:
+            self.buy_sent_at = len(self.closes)
             cash = state.cash
             if cash <= 0:
                 return []
